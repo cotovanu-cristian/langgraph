@@ -3354,6 +3354,109 @@ def test_subgraph_checkpoint_true_interrupt(
     }
 
 
+def test_stategraph_subgraph_task_reuse_on_resume(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    """StateGraph subgraph with @task: completed tasks reused on resume."""
+    calls: list[str] = []
+
+    @task
+    def expensive_step(val: str) -> str:
+        calls.append("expensive_step")
+        return f"{val}-processed"
+
+    class SubState(TypedDict):
+        data: str
+
+    def inner_node(state: SubState) -> dict[str, str]:
+        result = expensive_step(state["data"]).result()
+        feedback = interrupt("need-feedback")
+        return {"data": f"{result}-{feedback}"}
+
+    inner_builder = StateGraph(SubState)
+    inner_builder.add_node("worker", inner_node)
+    inner_builder.add_edge(START, "worker")
+    inner_builder.add_edge("worker", END)
+    inner_compiled = inner_builder.compile()
+
+    class OuterState(TypedDict):
+        data: str
+
+    def outer_node(state: OuterState) -> dict[str, str]:
+        result = inner_compiled.invoke({"data": state["data"]})
+        return {"data": result["data"]}
+
+    outer_builder = StateGraph(OuterState)
+    outer_builder.add_node("sub", outer_node)
+    outer_builder.add_edge(START, "sub")
+    outer_builder.add_edge("sub", END)
+    graph = outer_builder.compile(checkpointer=sync_checkpointer)
+
+    config = {"configurable": {"thread_id": "1"}}
+
+    # First run: expensive_step runs, then interrupt
+    result1 = graph.invoke({"data": "hello"}, config)
+    assert result1 == {
+        "data": "hello",
+        "__interrupt__": [
+            Interrupt(value="need-feedback", id=AnyStr()),
+        ],
+    }
+    assert calls == ["expensive_step"]
+
+    # Resume: expensive_step should NOT run again
+    result2 = graph.invoke(Command(resume="approved"), config)
+    assert result2 == {"data": "hello-processed-approved"}
+    assert calls == ["expensive_step"], (
+        "expensive_step should not re-run on resume, but was called again"
+    )
+
+
+def test_nested_entrypoint_interrupt_resume_reuses_tasks(
+    sync_checkpointer: BaseCheckpointSaver,
+) -> None:
+    """Nested @entrypoint with @task: completed tasks reused on resume."""
+    calls: list[str] = []
+
+    @task
+    def step_1(input_query: str) -> str:
+        calls.append("step_1")
+        return f"{input_query} bar"
+
+    @task
+    def human_feedback(input_query: str) -> str:
+        calls.append("human_feedback")
+        feedback = interrupt(f"Please provide feedback: {input_query}")
+        return f"{input_query} {feedback}"
+
+    @task
+    def step_3(input_query: str) -> str:
+        calls.append("step_3")
+        return f"{input_query} qux"
+
+    @entrypoint()
+    def child_graph(input_query: str) -> str:
+        result_1 = step_1(input_query).result()
+        result_2 = human_feedback(result_1).result()
+        return step_3(result_2).result()
+
+    @entrypoint(checkpointer=sync_checkpointer)
+    def parent_graph(input_query: str) -> str:
+        return child_graph.invoke(input_query)
+
+    config = {"configurable": {"thread_id": "1"}}
+    assert parent_graph.invoke("foo", config) == {
+        "__interrupt__": [
+            Interrupt(
+                value="Please provide feedback: foo bar",
+                id=AnyStr(),
+            )
+        ]
+    }
+    assert parent_graph.invoke(Command(resume="baz"), config) == "foo bar baz qux"
+    assert calls == ["step_1", "human_feedback", "human_feedback", "step_3"]
+
+
 def test_stream_subgraphs_during_execution(
     sync_checkpointer: BaseCheckpointSaver,
 ) -> None:
